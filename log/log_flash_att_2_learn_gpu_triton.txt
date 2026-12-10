@@ -1,0 +1,364 @@
+
+
+python3 flash_att_2_learn_gpu_triton.py
+Mode: CUDA GPU (NVIDIA GeForce RTX 5070 Ti)
+N=3 tokens, D=2, tiles BLOCK_M=2, BLOCK_N=2 -> 2 programs x 2 K/V tiles each
+
+Q =
+ [[1. 0.]
+ [0. 1.]
+ [1. 1.]] 
+K =
+ [[1. 0.]
+ [0. 2.]
+ [2. 2.]] 
+V =
+ [[1. 0.]
+ [0. 1.]
+ [1. 1.]]
+
+
+                Kᵀ (Rows of K flipped into columns)
+                [1,  0,  2] -> Row 1 of K
+                [0,  2,  2] -> Row 2 of K
+                        -> Row 3 of K
+ Q (Rows)
+[1, 0]  ---->  [[ 1,  0,  2 ],
+[0, 1]  ---->   [ 0,  2,  2 ],
+[1, 1]  ---->   [ 1,  2,  4 ]]
+
+
+--- What we want (normal attention, builds the full 3x3 matrix) ---
+S = Q K^T / sqrt(D):
+ [[0.707 0.    1.414]
+ [0.    1.414 1.414]
+ [0.707 1.414 2.828]]
+P = softmax(S) (each row sums to 1):
+ [[0.284 0.14  0.576]
+ [0.108 0.446 0.446]
+ [0.088 0.178 0.734]]
+O = P V:
+ [[0.86  0.716]
+ [0.554 0.892]
+ [0.822 0.912]]
+
+==============================================================================
+PROGRAM 0: owns query rows [0, 1]
+  HBM->SRAM  load Q tile (rows [0, 1]), kept in SRAM for the whole loop
+  SRAM init  m_i = -inf, l_i = 0, acc = 0
+------------------------------------------------------------------------------
+  step 0: HBM->SRAM  load K tile + V tile (keys [0, 1])
+    s = scores of this tile only (rows [0, 1] x keys [0, 1]):
+      [[0.707 0.   ]
+       [0.    1.414]]
+    row 0: m -inf -> 0.707 | alpha=exp(m_old-m_new)=0.000 | l 0.000*alpha + sum(p) = 1.493
+    row 1: m -inf -> 1.414 | alpha=exp(m_old-m_new)=0.000 | l 0.000*alpha + sum(p) = 1.243
+    p = exp(s - m_new), unnormalized:
+      [[1.    0.493]
+       [0.243 1.   ]]
+    acc/l (running output after this tile):
+      [[0.67  0.33 ]
+       [0.196 0.804]]
+------------------------------------------------------------------------------
+  step 1: HBM->SRAM  load K tile + V tile (keys [2])   [key 3 does not exist -> masked, padded with -inf]
+    s = scores of this tile only (rows [0, 1] x keys [2]):
+      [[1.414]
+       [1.414]]
+    row 0: m 0.707 -> 1.414  (new max! old stats get shrunk) | alpha=exp(m_old-m_new)=0.493 | l 1.493*alpha + sum(p) = 1.736
+    row 1: m 1.414 -> 1.414 | alpha=exp(m_old-m_new)=1.000 | l 1.243*alpha + sum(p) = 2.243
+    p = exp(s - m_new), unnormalized:
+      [[1.]
+       [1.]]
+    acc/l (running output after this tile):
+      [[0.86  0.716]
+       [0.554 0.892]]
+  SRAM->HBM  write final O rows [0, 1] = acc / l:
+      [[0.86  0.716]
+       [0.554 0.892]]
+
+==============================================================================
+PROGRAM 1: owns query rows [2]
+  HBM->SRAM  load Q tile (rows [2]), kept in SRAM for the whole loop
+  SRAM init  m_i = -inf, l_i = 0, acc = 0
+------------------------------------------------------------------------------
+  step 0: HBM->SRAM  load K tile + V tile (keys [0, 1])
+    s = scores of this tile only (rows [2] x keys [0, 1]):
+      [[0.707 1.414]]
+    row 2: m -inf -> 1.414 | alpha=exp(m_old-m_new)=0.000 | l 0.000*alpha + sum(p) = 1.493
+    p = exp(s - m_new), unnormalized:
+      [[0.493 1.   ]]
+    acc/l (running output after this tile):
+      [[0.33 0.67]]
+------------------------------------------------------------------------------
+  step 1: HBM->SRAM  load K tile + V tile (keys [2])   [key 3 does not exist -> masked, padded with -inf]
+    s = scores of this tile only (rows [2] x keys [2]):
+      [[2.828]]
+    row 2: m 1.414 -> 2.828  (new max! old stats get shrunk) | alpha=exp(m_old-m_new)=0.243 | l 1.493*alpha + sum(p) = 1.363
+    p = exp(s - m_new), unnormalized:
+      [[1.]]
+    acc/l (running output after this tile):
+      [[0.822 0.912]]
+  SRAM->HBM  write final O rows [2] = acc / l:
+      [[0.822 0.912]]
+
+==============================================================================
+Triton O:
+ [[0.86  0.716]
+ [0.554 0.892]
+ [0.822 0.912]]
+Reference O:
+ [[0.86  0.716]
+ [0.554 0.892]
+ [0.822 0.912]]
+max |difference| = 1.19e-07  ->  PASS
+
+==============================================================================
+COMPILED KERNEL on NVIDIA GeForce RTX 5070 Ti
+  registers per thread : 40
+  register spills      : 0
+  shared memory (SRAM) : 0 bytes per program
+  num_warps            : 4
+  saved kernel_ttir.txt (316 lines)
+  saved kernel_ttgir.txt (371 lines)
+  saved kernel_ptx.txt (596 lines)
+  ttir  = Triton IR: your code as tensor ops (tt.load, tt.store, tt.reduce ...)
+  ttgir = same ops with GPU data layouts chosen by the compiler
+  ptx   = NVIDIA assembly. Look for ld.global (HBM read), st.global (HBM write),
+          and ld.shared / st.shared (SRAM) if the compiler used shared memory.
+  With tiles this tiny the compiler may keep everything in registers: shared memory can be 0.
+
+HBM traffic (elements read+written):
+  N=3     D=2   naive=          60  flash=          36  ratio=1.7x
+  N=4096  D=64  naive=  68,157,440  flash=  17,301,504  ratio=3.9x
+  (flash re-reads K,V once per query tile but never writes the NxN matrix;
+   for tiny N the ratio is meaningless, it only matters for large N)
+
+Saved: fig1_tiles_on_matrix.png, fig2_step_by_step.png
+
+
+
+======================================================================================================================================================
+  • HBM / VRAM (Global Memory): High Bandwidth Memory (~16GB). Very large capacity, but slow latency (~400–800 clock cycles).
+  • SM (Streaming Multiprocessor): The compute engines on the GPU.
+  • SRAM (Register File & Shared Memory): Fast on-chip memory within each SM (~100–228 KB per SM). Extremely fast latency (~20–30 clock cycles).
+
+                          +---------------------------------------+
+                          |       HBM / VRAM (Global Memory)      |
+                          |  Tensors: Q, K, V, O (Full sequence)  |
+                          +---------------------------------------+
+                                      |                 ^
+          tl.load Q tile (once)       |                 | tl.store O tile (once)
+          tl.load K, V tiles (stream) v                 |
+                          +---------------------------------------+
+                          |         SRAM / Registers (SM)         |
+                          |                                       |
+                          |  - Kept in SRAM: Q tile               |
+                          |  - Running Stats: m_i, l_i, acc       |
+                          |  - Temporary: K tile, V tile, S, P    |
+                          |  - Online Softmax Rescaling:          |
+                          |      alpha = exp(m_old - m_new)       |
+                          |      acc   = acc * alpha + P @ V      |
+                          |      l_i   = l_i * alpha + sum(P)     |
+                          +---------------------------------------+
+
+  #### Step-by-Step GPU Execution for N = 3, D = 2 (Tiles of size 2):
+
+  With N = 3 and BLOCK_M = BLOCK_N = 2, the grid launches NP = ⌈3/2⌉ = 2 programs:
+
+  • Program 0 processes Query tokens 0 and 1.
+  • Program 1 processes Query token 2 (with 1 row of padding).
+
+  Inside Program 0:
+
+  1. Load Q into SRAM (Only Once):
+    q = tl.load(Q + offs_m[:, None] * D + offs_d[None, :], ...)
+  Query rows 0 and 1 are fetched from HBM and held in SRAM registers for the entire lifetime of this program.
+  2. Initialize Running State in SRAM:
+    m_i = tl.full([BLOCK_M], float("-inf"))   # running max for each query row
+    l_i = tl.zeros([BLOCK_M])                 # running sum of exponentials (denominator)
+    acc = tl.zeros([BLOCK_M, D])              # running attention output (numerator)
+
+  3. Loop Over Key/Value Tiles in HBM:
+      • Iteration t = 0 (Keys 0 and 1):
+          • Load: k and v tiles are pulled from HBM to SRAM.
+          • Score: S^{(0)} = q · kᵀ · scale.
+          • Local max: mᵢⱼ = max(S^{(0)}).
+          • Update max: m_{new} = max(mᵢ, mᵢⱼ).
+          • Rescaling factor: α = exp(mᵢ - m_{new}). (Since mᵢ = -∞, α = 0).
+          • Local probabilities: P^{(0)} = exp(S^{(0)} - m_{new}).
+          • Update accumulators in SRAM:
+
+
+
+                     (0)
+    lᵢ ← lᵢ · α + ∑ P
+
+                     (0)
+    acc ← acc · α + P    · v
+
+    mᵢ ← m
+          new
+
+     - **Evict:** The K and V tiles from step 0 are discarded from SRAM.
+
+  • Iteration t = 1 (Key 2 + Padding Key 3):
+      • Load: Next k and v tiles loaded from HBM into SRAM. Padded positions are masked to -∞.
+      • Score: S^{(1)} = q · kᵀ · scale.
+      • Local max: mᵢⱼ = max(S^{(1)}).
+      • New running max: m_{new} = max(mᵢ, mᵢⱼ).
+      • Rescaling factor α:
+
+
+    α = exp⎛m    - m   ⎞
+           ⎝ old    new⎠
+
+       *If the new keys produced a higher score, m_{new} > m_{old}, then α < 1. All old partial results in SRAM are multiplied by α to downscale them to the new
+  exponent base!*
+     - **Accumulate:**
+
+                     (1)
+    lᵢ ← lᵢ · α + ∑ P
+
+                     (1)
+    acc ← acc · α + P    · v
+
+    mᵢ ← m
+          new
+
+  4. Normalize and Write Back to HBM:
+    acc = acc / l_i[:, None]
+    tl.store(O + ..., acc, ...)
+  Output tile rows 0 and 1 are written to HBM. The full 3 × 3 attention matrix S was never written to HBM.
+
+
+    Hardware Inspection Enabled:
+      • The script compiles the kernel with NVIDIA CUDA and dumps:
+          • kernel_ttir.txt: Triton Intermediate Representation.
+          • kernel_ttgir.txt: GPU IR with thread layouts.
+          • kernel_ptx.txt: Raw NVIDIA PTX assembly (showing ld.global, st.global, register usage, and shared memory).
+
+
+
+
+  1. SPMD (Single Program, Multiple Data) & Grid Launch: How tl.program_id(0) divides the work into independent tiles executed across GPU Streaming Multiprocessors
+  (SMs).
+  2. Pointer Arithmetic & Strides: How offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M) calculates pointers to global HBM memory.
+  3. Boundary Masking: Why mask=row_ok[:, None] is necessary to prevent GPU out-of-bounds memory faults when sequence lengths don't divide cleanly into power-of-two
+  tiles.
+  4. HBM ↔ SRAM Lifecycle: Loading blocks into registers/SRAM with tl.load, performing local updates, and writing back with tl.store.
+  5. The Online Softmax Accumulation Loop: Tracking running statistics (m, l, α, acc) across streaming tiles without materializing the full quadratic matrix.
+
+  The only differences when you transition to production industry code are:
+
+  • Switching from tl.sum(q * k) to tl.dot(q, k.T) to activate Tensor Cores (MMA).
+  • Scaling tile sizes from 2 × 2 to 64 × 64 or 128 × 64.
+  • Indexing 4D tensors [Batch, Heads, SeqLen, HeadDim] instead of a flat 2D matrix.
+
+  flash_att/
+    ├── flash_att_learn_gpu_triton.py   <-- Educational "X-Ray" (White-box, small input, step-by-step logs)
+    ├── flash_att_triton.py             <-- Real Production Kernel (Black-box, silent, maximum performance)
+    └── flash_attn_triton_viz.py         <-- Verification & Benchmarking (PyTorch reference + speed/memory plots)
+
+
+
+======================================================================================================================================================
+CẦN ĐỌC GÌ 
+
+
+  #### A. In the Terminal Log: Focus on ONLY 4 Values
+
+  Look at PROGRAM 0, Row 0 across Step 0 and Step 1:
+
+    Step 0: load K[0, 1]
+      row 0: m -inf -> 0.707 | alpha=0.000 | l = 1.493
+    Step 1: load K[2]
+      row 0: m 0.707 -> 1.414 (new max!) | alpha=0.493 | l = 1.736
+
+  Here is the exact calculation inside SRAM you should follow:
+
+  1. m (Running Row Maximum):
+      • At Step 0, the maximum score from keys [0, 1] is 𝟎.𝟕𝟎𝟕.
+      • At Step 1, key [2] produces a score of 𝟏.𝟒𝟏𝟒.
+      • The maximum grew from 0.707 → 1.414.
+  2. alpha = exp(m_old - m_new) (The Core Trick of FlashAttention):
+      • Because the max grew, all previous partial sums calculated in Step 0 are using the wrong exponent base (e^{0.707} instead of e^{1.414}).
+      • Rather than re-reading keys 0 and 1 from HBM, GPU adjusts the old numbers using:
+
+
+    α = exp(0.707 - 1.414) = exp(-0.707) ≈ 𝟎.𝟒𝟗𝟑
+
+  • When the max does not grow (e.g., Row 1 at Step 1), α = exp(1.414 - 1.414) = 𝟏.𝟎𝟎𝟎 (no rescaling needed).
+
+  3. l (Running Denominator ∑ exp(s)):
+      • The old denominator 1.493 is shrunk by α, and the new key exponential (exp(1.414 - 1.414) = 1.0) is added:
+
+
+    l    = 1.493 × 0.493 + 1.0 = 𝟏.𝟕𝟑𝟔
+     new
+
+  4. acc/l (Running Output Vector):
+      • After Step 0: [0.670, 0.330] (partial attention from keys 0 & 1).
+      • After Step 1: [0.860, 0.716] (corrected and fully matched with the reference!).
+
+  ──────
+  #### B. Compiler file (log) for Small input N = 3 --> input nhỏ (load thẳng vào Register - không tính ở SRAM nên shared = 0)
+
+  1. kernel_ttir.txt (Triton IR):
+      • What it is: High-level tensor operations (tt.load, tt.store, tt.reduce) before any GPU hardware details are decided.
+      • What to learn: See how Triton represents your Python loop as a static computational graph.
+
+  2. kernel_ttgir.txt (Triton GPU IR):
+      • What it is: Hardware mapping. Triton decides which GPU warps and threads hold which tile elements (thread layouts).
+
+  3. kernel_ptx.txt (NVIDIA Assembly):
+      • What it is: The actual machine instructions executed by your RTX 5070 Ti.
+      • The ONLY two instructions to search for:
+
+          • ld.global: Reads from HBM/VRAM (slow).
+          • st.global: Writes to HBM/VRAM (slow).
+
+      • Notice: In the inner loop of FlashAttention, there are NO st.global calls for scores S or probabilities P! Everything stays on-chip.
+      • Why shared memory (SRAM) : 0 bytes per program?
+
+      On your RTX 5070 Ti, the compiler allocated 40 "registers per thread". Because 2 × 2 tiles are so tiny, they fit entirely inside registers. Registers are the
+      fastest on-chip memory on the SM (even faster than shared memory). For larger tiles (64 × 64), shared memory (ld.shared/st.shared) is used.
+
+
+==============================================================================
+    --- 1. STANDARD NAIVE ATTENTION (Full materialization in HBM / VRAM) ---
+    Memory Flow:
+      1. Load Q [3,2], K [3,2] from HBM -> Compute S [3,3] -> STORE to HBM (O(N^2) memory!)
+      2. Load S [3,3] from HBM -> Compute P=softmax(S) [3,3] -> STORE to HBM
+      3. Load P [3,3], V [3,2] from HBM -> Compute O [3,2] -> STORE to HBM
+    Full S (Logits) [stored in HBM]:
+     [[0.707 0.    1.414]
+      [0.    1.414 1.414]
+      [0.707 1.414 2.828]]
+    Full P (Softmax probs) [stored in HBM]:
+     [[0.284 0.14  0.576]
+      [0.108 0.446 0.446]
+      [0.088 0.178 0.734]]
+    Final O (Output) [stored in HBM]:
+     [[0.86  0.716]
+      [0.554 0.892]
+      [0.822 0.912]]
+    ==============================================================================
+    --- 2. FLASH ATTENTION 2 (Fused Triton Kernel: Tile-by-Tile in SRAM) ---
+    Memory Flow:
+      - S and P matrices are NEVER materialized in HBM! Zero O(N^2) global memory overhead.
+      - Q tile is loaded ONCE into fast SM registers/SRAM and held in place.
+      - K and V stream tile-by-tile from HBM into SRAM.
+      - Online softmax running stats (m_i, l_i, acc) are updated on-the-fly in SRAM.
+      - Only final O is written back to HBM at the very end.
+
+
+
+======================================================================================================================================================
+   Feature                                         | Didactic Kernel (flash_att_2_learn_gpu_triton.py) | Hardware Kernel (flash_att_2_tile32x32.py)
+  -------------------------------------------------|---------------------------------------------------|-------------------------------------------------------------
+   Tile Size                                       | 2 × 2 (Too small for Tensor Cores)                | 32 × 32 (Activates Tensor Cores & Shared Memory)
+   Tensor Shapes                                   | Flat 2D: [3, 2]                                   | Standard 4D: [Batch = 1, Heads = 2, SeqLen = 128, Dim = 32]
+   Matmul Operator                                 | Scalar tl.sum(q * k) on CUDA ALU cores            | tl.dot(q, k.T) on hardware Tensor Cores
+   Shared Memory (SRAM)                            | 0 bytes (only thread registers)                   | Allocated on-chip (typically 4 KB – 12 KB per block)
+   PTX Assembly                                    | Register arithmetic                               | ld.shared, st.shared, and mma / wgmma instructions
+   Peak VRAM                                       | < 1 KB                                            | ∼ 64 KB (Well below your 16GB limit)
